@@ -26,7 +26,7 @@ jobs:
           gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID/jobs?per_page=50" > /tmp/jobs.json
           for id in $(jq -r '.jobs[] | select(.name != "collect") | .id' /tmp/jobs.json); do
             name=$(jq -r ".jobs[] | select(.id==$id) | .name" /tmp/jobs.json)
-            if ! gh api "repos/${{ github.repository }}/actions/jobs/$id/logs" > /tmp/job.log 2>/tmp/err.txt; then
+           if ! curl -sfL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/actions/jobs/$id/logs" -o /tmp/job.log 2>/tmp/err.txt; then
               echo "NO CAPTURE log fetch failed: $(head -c 300 /tmp/err.txt)" > /tmp/job.log
             fi
             echo "<!-- $name: $(wc -l < /tmp/job.log) log lines -->" >> "$out"
