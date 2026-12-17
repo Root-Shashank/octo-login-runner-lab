@@ -1,0 +1,126 @@
+name: runner-checks
+# Real-runner verification of OctopusDeploy/login findings F-01, F-02, F-03.
+# Everything runs against mock servers on 127.0.0.1 inside each job. No Octopus instance, no secrets.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["results/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  SA_ID: "00000000-0000-4000-8000-00000000beef"   # fake service-account GUID -> JWT aud no real Octopus trusts
+  LOGIN_SHA: b6156b03b4b892ffc8e9c57d098e9fe1866dcdb3 # v2.0.3 == v2
+
+jobs:
+  f01:
+    name: "f01 (${{ matrix.mode }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [A, B, TLSDOWN]
+    env:
+      NODE_EXTRA_CA_CERTS: ${{ github.workspace }}/certs/ca.crt
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lab CA + 127.0.0.1 cert
+        run: |
+          mkdir -p certs && cd certs
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 2 -subj "/CN=lab-ca" 2>/dev/null
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=127.0.0.1" 2>/dev/null
+          printf "subjectAltName=IP:127.0.0.1\n" > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 2 -extfile ext.cnf 2>/dev/null
+      - name: Start mocks
+        run: |
+          nohup node mock.mjs ${{ matrix.mode }} > mock.log 2>&1 &
+          sleep 2; cat mock.log
+      - name: OctopusDeploy/login v2.0.3 (unmodified)
+        id: login
+        continue-on-error: true
+        uses: OctopusDeploy/login@b6156b03b4b892ffc8e9c57d098e9fe1866dcdb3
+        with:
+          server: ${{ matrix.mode == 'TLSDOWN' && 'https://127.0.0.1:8443' || 'http://127.0.0.1:8001' }}
+          service_account_id: ${{ env.SA_ID }}
+      - name: Evidence
+        if: always()
+        run: |
+          echo "login outcome=${{ steps.login.outcome }}"
+          if [ -s /tmp/capture.jsonl ]; then sed 's/^/CAPTURE /' /tmp/capture.jsonl; else echo "NO CAPTURE"; fi
+          echo "LATER-STEP OCTOPUS_ACCESS_TOKEN=$OCTOPUS_ACCESS_TOKEN"
+
+  f02:
+    name: "f02 (${{ matrix.variant }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [inject, control]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start mocks
+        run: |
+          nohup node mock.mjs OK > mock.log 2>&1 &
+          sleep 2; cat mock.log
+      - name: Build server input (multi-line only in 'inject')
+        run: |
+          if [ "${{ matrix.variant }}" = inject ]; then
+            { echo 'SERVER_IN<<EOF_LAB'; echo 'http://127.0.0.1:8001/x?'; echo '::stop-commands::labpause'; echo 'EOF_LAB'; } >> "$GITHUB_ENV"
+          else
+            echo 'SERVER_IN=http://127.0.0.1:8001' >> "$GITHUB_ENV"
+          fi
+      - name: OctopusDeploy/login v2.0.3 (unmodified)
+        id: login
+        continue-on-error: true
+        uses: OctopusDeploy/login@b6156b03b4b892ffc8e9c57d098e9fe1866dcdb3
+        with:
+          server: ${{ env.SERVER_IN }}
+          service_account_id: ${{ env.SA_ID }}
+      - name: Later step prints credentials (does GitHub mask them?)
+        if: always()
+        run: |
+          echo "login outcome=${{ steps.login.outcome }}"
+          echo "LATER-STEP env OCTOPUS_ACCESS_TOKEN=$OCTOPUS_ACCESS_TOKEN"
+          echo "LATER-STEP output access_token=${{ steps.login.outputs.access_token }}"
+          echo "JWT-ECHO $(cat /tmp/jwt.txt 2>/dev/null || echo none)"
+
+  f03:
+    name: "f03 (api_key not masked)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: OctopusDeploy/login v2.0.3, api_key from a non-secret source
+        id: login
+        uses: OctopusDeploy/login@b6156b03b4b892ffc8e9c57d098e9fe1866dcdb3
+        with:
+          server: http://127.0.0.1:8001
+          api_key: API-LABFAKEKEY000000000000000000
+      - name: Later step prints output
+        run: echo "LATER-STEP api_key output=${{ steps.login.outputs.api_key }}"
+
+  collect:
+    needs: [f01, f02, f03]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull job logs (as GitHub stored them, i.e. after masking) and commit redacted evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p results
+          out="results/run-${{ github.run_id }}.md"
+          echo "# run ${{ github.run_id }} ($(date -u +%FT%TZ))" > "$out"
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=50" > /tmp/jobs.json
+          for id in $(jq -r '.jobs[] | select(.name != "collect") | .id' /tmp/jobs.json); do
+            name=$(jq -r ".jobs[] | select(.id==$id) | .name" /tmp/jobs.json)
+            gh api "repos/${{ github.repository }}/actions/jobs/$id/logs" > /tmp/job.log 2>/dev/null || echo "log fetch failed" > /tmp/job.log
+            python3 redact.py /tmp/job.log "$name" >> "$out"
+          done
+          git config user.name "lab-bot"; git config user.email "lab-bot@users.noreply.github.com"
+          git add results && git commit -m "results: run ${{ github.run_id }}" && git push
