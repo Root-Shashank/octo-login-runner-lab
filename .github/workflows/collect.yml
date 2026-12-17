@@ -1,0 +1,36 @@
+name: collect
+on:
+  workflow_run:
+    workflows: [runner-checks]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: runner-checks run id
+        required: true
+permissions:
+  actions: read
+  contents: write
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: |
+          mkdir -p results
+          out="results/run-$RUN_ID-v2.md"
+          echo "# run $RUN_ID ($(date -u +%FT%TZ))" > "$out"
+          gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID/jobs?per_page=50" > /tmp/jobs.json
+          for id in $(jq -r '.jobs[] | select(.name != "collect") | .id' /tmp/jobs.json); do
+            name=$(jq -r ".jobs[] | select(.id==$id) | .name" /tmp/jobs.json)
+            if ! gh api "repos/${{ github.repository }}/actions/jobs/$id/logs" > /tmp/job.log 2>/tmp/err.txt; then
+              echo "NO CAPTURE log fetch failed: $(head -c 300 /tmp/err.txt)" > /tmp/job.log
+            fi
+            echo "<!-- $name: $(wc -l < /tmp/job.log) log lines -->" >> "$out"
+            python3 redact.py /tmp/job.log "$name" >> "$out"
+          done
+          git config user.name lab-bot; git config user.email lab-bot@users.noreply.github.com
+          git add results && git commit -m "results: run $RUN_ID (v2)" && git push
